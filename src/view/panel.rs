@@ -42,6 +42,7 @@ pub(super) enum Options {
     Alerts,
     Keys,
     Games,
+    Devices,
 }
 
 /// 탭에 나오는 설정(`LINES`의 자리)
@@ -590,12 +591,14 @@ impl View {
             ("bell", "알림", show(Options::Alerts)),
             ("keyboard", "단축키", show(Options::Keys)),
             ("gamepad-2", "게임", show(Options::Games)),
+            ("headset", "장치", show(Options::Devices)),
         ];
         let (at, lines) = match self.options {
             Options::General => (0, self.draw_general(colors, cx).into_any_element()),
             Options::Alerts => (1, self.draw_alerts(colors, cx).into_any_element()),
             Options::Keys => (2, self.draw_shortcuts(colors, cx).into_any_element()),
             Options::Games => (3, self.draw_games(colors, cx).into_any_element()),
+            Options::Devices => (4, self.draw_devices(colors, cx)),
         };
         let tabs = parts::tabs("options tabs", at, choices, colors);
         panel(colors)
@@ -681,8 +684,8 @@ impl View {
         let options = [
             (
                 "arrow-left-right",
-                "연결된 버즈로 소리 자동 전환",
-                "버즈를 꺼내면 Windows 출력이 그 버즈로 바뀝니다",
+                "소리 자동 전환",
+                "버즈를 꺼내거나 헤드셋을 켜면 그쪽으로 바뀝니다",
                 saved.auto_switch,
                 MenuAction::AutoSwitch(!saved.auto_switch),
             ),
@@ -728,7 +731,7 @@ impl View {
                 Alert::Switch,
                 "arrow-left-right",
                 "소리 자동 전환",
-                "소리가 다른 버즈로 옮겨 가면",
+                "소리가 다른 버즈나 헤드셋으로 옮겨 가면",
             ),
             (
                 Alert::Shortcut,

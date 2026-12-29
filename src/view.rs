@@ -4,11 +4,12 @@ mod games;
 mod icons;
 mod menu;
 mod mini;
+mod others;
 mod panel;
 mod parts;
 mod sync;
 
-use crate::app::{Battery, Cell, Color, MenuAction, Message, Row};
+use crate::app::{Battery, Cell, Color, MenuAction, Message, OtherRow, Row};
 use crate::news;
 use crate::update::{self, Update};
 use gpui_kit::*;
@@ -37,6 +38,10 @@ const GAP: f32 = 12.;
 const TITLE: f32 = 52.;
 const CARD_WIDTH: f32 = 292.;
 const CARD_HEIGHT: f32 = 284.;
+/// 버즈가 아닌 장치 한 줄
+const OTHER: f32 = 54.;
+/// 이보다 많으면 목록 안에서 스크롤한다
+const OTHERS: f32 = 4.;
 /// 탭을 바꿔도 창이 들썩이지 않게 모든 탭이 같은 높이를 쓴다
 const PANEL_HEIGHT: f32 = 352.;
 /// 버즈를 막 열었을 때 자리만 보여 주는 시간
@@ -212,13 +217,23 @@ fn page_size(page: &Page, battery: &Battery, most: Size<Pixels>) -> Size<Pixels>
     } else {
         down * (CARD_HEIGHT + GAP) - GAP
     };
+    let others = battery.others.iter().filter(|o| o.shown()).count() as f32;
+    let others = if others > 0. {
+        GAP + others.min(OTHERS) * OTHER + 2.
+    } else {
+        0.
+    };
     let below = match page {
         Page::Device(..) => GAP + PANEL_HEIGHT,
         Page::Options => GAP + panel::OPTIONS_HEIGHT,
         _ => 0.,
     };
     let width = across * (CARD_WIDTH + GAP) - GAP + PAD * 2.;
-    size(px(width + 2.), px(TITLE + PAD + cards + below + PAD + 2.)).min(&most)
+    size(
+        px(width + 2.),
+        px(TITLE + PAD + cards + others + below + PAD + 2.),
+    )
+    .min(&most)
 }
 
 /// 크기를 바꾸고, 화면 밖으로 넘치면 화면 끝에 맞춘다. 놓은 자리를 돌려준다.
@@ -811,6 +826,7 @@ impl View {
             cards = cards.child(self.draw_card(row, &base.tinted(Some(row.color)), cx));
         }
         body = body.child(cards);
+        body = body.children(self.draw_others(base, cx));
         match page {
             Page::Device(id, tab) => {
                 if let Some(row) = rows.iter().find(|r| r.usb_id == *id) {

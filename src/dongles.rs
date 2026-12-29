@@ -1,5 +1,6 @@
 //! 꽂혀 있는 INZONE Buds 동글을 찾고, Windows 소리 장치와 짝짓는다.
 
+use crate::headset::{MODELS, Other, Source};
 use crate::protocol::REPORT_SIZE;
 use std::collections::HashMap;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -11,6 +12,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetHidGuid, HidD_GetPreparsedData,
     HidP_GetCaps, PHIDP_PREPARSED_DATA,
 };
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -57,14 +59,99 @@ pub fn find() -> Vec<Dongle> {
     found
 }
 
+/// 수신기가 꽂혀 있는 무선 헤드셋
+pub fn receivers() -> Vec<Other> {
+    let mut found: Vec<Other> = Vec::new();
+    for path in hid_paths() {
+        let lower = path.to_ascii_lowercase();
+        let Some((_, product)) = lower.split_once("vid_1038&pid_") else {
+            continue;
+        };
+        let product = product
+            .get(..4)
+            .and_then(|p| u16::from_str_radix(p, 16).ok());
+        let Some(model) = MODELS.into_iter().find(|m| Some(m.product) == product) else {
+            continue;
+        };
+        let right = match model.page() {
+            Ok(page) => is_channel(&path, |caps| (caps.UsagePage, caps.Usage) == (page, 1)),
+            Err(interface) => {
+                lower.contains(interface)
+                    && is_channel(&path, |caps| {
+                        caps.UsagePage >= 0xFF00 && caps.OutputReportByteLength > 0
+                    })
+            }
+        };
+        let key = format!("1038:{:04x}", model.product);
+        if !right || found.iter().any(|f| f.key == key) {
+            continue;
+        }
+        let usb = format!(r"USB\VID_1038&PID_{:04X}", model.product);
+        // 게임용과 채팅용으로 나뉘어 있으면 첫 번째가 일반 소리 출력이다
+        let endpoint = [format!("{usb}&MI_00"), usb]
+            .iter()
+            .find_map(|usb| sounds_of(usb).into_values().find_map(|(_, id)| id));
+        found.push(Other {
+            key,
+            name: model.name.into(),
+            endpoint,
+            source: Source::Receiver {
+                hid_path: path,
+                model,
+            },
+        });
+    }
+    found
+}
+
+/// PC와 짝지은 블루투스 이어폰과 스피커. 끊겨 있는 것도 들어 있다.
+pub fn bluetooth() -> Vec<Other> {
+    let mut found: Vec<Other> = Vec::new();
+    for sound in all_sounds() {
+        // 통화용(BTHHFENUM)은 음질이 낮아 소리 출력으로 쓰지 않는다
+        let wireless = sound.device.contains("BTH") && !sound.device.contains("BTHHFENUM");
+        if !wireless || sound.state & 0x1000_0000 != 0 {
+            continue;
+        }
+        let name = sound.product.or(sound.name);
+        let name = name.unwrap_or_else(|| "블루투스 장치".into());
+        let name = name.trim_end_matches(" Stereo");
+        let other = Other {
+            key: format!("bluetooth:{name}"),
+            name: name.to_owned(),
+            endpoint: Some(sound.id),
+            source: Source::Bluetooth {
+                on: sound.state & 0xF == 1,
+            },
+        };
+        // 다시 짝지으면 옛 장치가 같은 이름으로 남으므로 연결된 쪽만 둔다
+        let same = found.iter().position(|f| f.name == other.name);
+        let on = other.source == Source::Bluetooth { on: true };
+        match same {
+            Some(at) if on => found[at] = other,
+            Some(_) => {}
+            None => found.push(other),
+        }
+    }
+    found
+}
+
 /// 동글에는 HID 창구가 다섯 개 있고 그중 배터리를 묻는 것은 하나다.
 fn is_control_channel(path: &str) -> bool {
+    is_channel(path, |caps| {
+        (caps.UsagePage, caps.Usage) == (0xFF04, 1)
+            && usize::from(caps.InputReportByteLength) == REPORT_SIZE
+            && usize::from(caps.OutputReportByteLength) == REPORT_SIZE
+    })
+}
+
+fn is_channel(path: &str, right: impl Fn(&HIDP_CAPS) -> bool) -> bool {
     let name = HSTRING::from(path);
-    // SAFETY: 접근 권한 0으로 열어 정보만 읽는다. 핸들은 Owned가, 분석 데이터는 아래에서 한 번 해제한다.
-    unsafe {
-        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        let none = FILE_FLAGS_AND_ATTRIBUTES(0);
-        let Ok(handle) = CreateFileW(
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let none = FILE_FLAGS_AND_ATTRIBUTES(0);
+    // SAFETY: 접근 권한 0으로 열어 정보만 읽는다. 핸들은 Owned가 닫는다.
+    let handle = unsafe {
+        CreateFileW(
             PCWSTR(name.as_ptr()),
             0,
             share,
@@ -72,50 +159,73 @@ fn is_control_channel(path: &str) -> bool {
             OPEN_EXISTING,
             none,
             None,
-        ) else {
-            return false;
-        };
-        let handle = Owned::new(handle);
-        let mut data = PHIDP_PREPARSED_DATA::default();
-        if !HidD_GetPreparsedData(*handle, &mut data) {
-            return false;
+        )
+        .map(|handle| Owned::new(handle))
+    };
+    handle.is_ok_and(|handle| caps(*handle).is_some_and(|caps| right(&caps)))
+}
+
+/// HID 창구의 쓰임새와 보고서 길이
+pub fn caps(handle: HANDLE) -> Option<HIDP_CAPS> {
+    let mut data = PHIDP_PREPARSED_DATA::default();
+    let mut caps = HIDP_CAPS::default();
+    // SAFETY: 부르는 쪽이 살아 있는 핸들을 주고, 분석 데이터는 받은 뒤 한 번 해제한다.
+    unsafe {
+        if !HidD_GetPreparsedData(handle, &mut data) {
+            return None;
         }
-        let mut caps = HIDP_CAPS::default();
-        let ok = HidP_GetCaps(data, &mut caps) == HIDP_STATUS_SUCCESS;
+        let read = HidP_GetCaps(data, &mut caps) == HIDP_STATUS_SUCCESS;
         let _ = HidD_FreePreparsedData(data);
-        ok && (caps.UsagePage, caps.Usage) == (0xFF04, 1)
-            && usize::from(caps.InputReportByteLength) == REPORT_SIZE
-            && usize::from(caps.OutputReportByteLength) == REPORT_SIZE
+        read.then_some(caps)
     }
 }
 
 /// 동글별 소리 출력 장치의 이름과 ID
 fn sounds() -> HashMap<String, (Option<String>, Option<String>)> {
-    let mut found = HashMap::new();
+    // 게임 쪽(MI_03)이 일반 소리 출력이다
+    sounds_of(r"USB\VID_054C&PID_0EC2&MI_03")
+}
+
+fn sounds_of(usb: &str) -> HashMap<String, (Option<String>, Option<String>)> {
+    let sounds = all_sounds().into_iter().filter_map(|sound| {
+        let usb = sound.device.get(sound.device.find(usb)?..)?;
+        let endpoint = (sound.state & 0x1000_000F == 1).then_some(sound.id);
+        Some((ancestor(usb, 1)?, (sound.name, endpoint)))
+    });
+    sounds.collect()
+}
+
+/// Windows가 기억하는 소리 출력 장치 하나
+struct Sound {
+    id: String,
+    /// 이 소리를 내는 장치의 ID
+    device: String,
+    name: Option<String>,
+    product: Option<String>,
+    /// 아래 네 비트가 1이면 쓸 수 있고, 0x10000000이 있으면 사용자가 꺼 둔 것이다
+    state: u32,
+}
+
+fn all_sounds() -> Vec<Sound> {
     let Ok(render) = windows_registry::LOCAL_MACHINE
         .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render")
     else {
-        return found;
+        return Vec::new();
     };
-    for id in render.keys().into_iter().flatten() {
-        let sound = || {
-            let key = render.open(&id).ok()?;
-            let properties = key.open("Properties").ok()?;
-            let device = properties
-                .get_string("{b3f8fa53-0004-438e-9003-51a46e139bfc},2")
-                .ok()?;
-            let name = properties
-                .get_string("{a45c254e-df1c-4efd-8020-67d146a850e0},2")
-                .ok();
-            // 게임 쪽(MI_03)이 일반 소리 출력이다
-            let usb = device.get(device.find(r"USB\VID_054C&PID_0EC2&MI_03")?..)?;
-            let state = key.get_u32("DeviceState").ok()?;
-            let endpoint = (state & 0x1000_000F == 1).then(|| format!("{{0.0.0.00000000}}.{id}"));
-            Some((ancestor(usb, 1)?, (name, endpoint)))
-        };
-        found.extend(sound());
-    }
-    found
+    let ids = render.keys().into_iter().flatten();
+    ids.filter_map(|id| {
+        let key = render.open(&id).ok()?;
+        let properties = key.open("Properties").ok()?;
+        let text = |name: &str| properties.get_string(name).ok();
+        Some(Sound {
+            device: text("{b3f8fa53-0004-438e-9003-51a46e139bfc},2")?,
+            name: text("{a45c254e-df1c-4efd-8020-67d146a850e0},2"),
+            product: text("{b3f8fa53-0004-438e-9003-51a46e139bfc},6"),
+            state: key.get_u32("DeviceState").ok()?,
+            id: format!("{{0.0.0.00000000}}.{id}"),
+        })
+    })
+    .collect()
 }
 
 /// 꽂혀 있는 장치의 `levels` 단계 위 부모 ID

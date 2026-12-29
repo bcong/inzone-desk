@@ -9,6 +9,7 @@ mod deck;
 mod dongles;
 mod drain;
 mod games;
+mod headset;
 mod history;
 mod monitor;
 mod news;
@@ -101,7 +102,9 @@ fn main() {
 fn handle(message: Message, battery: &Entity<Battery>, tray: &Tray, cx: &mut App) {
     let option = matches!(message, Message::Menu(_));
     battery.update(cx, |battery, cx| match message {
-        Message::Scanned(found) => battery.scanned(found, cx),
+        Message::Scanned(found, receivers) => battery.scanned(found, receivers, cx),
+        Message::Bluetooth(found, output) => battery.bluetooth(found, output, cx),
+        Message::Headset(session, status) => battery.headset_changed(session, status, cx),
         Message::Dongle(session, event) => battery.received(session, event, cx),
         Message::Toggle | Message::Menu(MenuAction::Toggle) => battery.toggle(cx),
         Message::Show => battery.show(cx),

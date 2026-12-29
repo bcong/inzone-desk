@@ -47,12 +47,7 @@ impl Tray {
         let toggle = MenuItem::new("배터리 창 보이기/숨기기", true, None);
         let on_top = CheckMenuItem::new("항상 위에 표시", true, saved.on_top, None);
         let mini = CheckMenuItem::new("작은 창", true, saved.mini, None);
-        let auto_switch = CheckMenuItem::new(
-            "연결된 버즈로 소리 자동 전환",
-            true,
-            saved.auto_switch,
-            None,
-        );
+        let auto_switch = CheckMenuItem::new("소리 자동 전환", true, saved.auto_switch, None);
         let full_alert = CheckMenuItem::new("충전 완료 알림", true, saved.full_alert, None);
         let auto_update = CheckMenuItem::new("자동 업데이트", true, saved.auto_update, None);
         let autostart = CheckMenuItem::new("Windows 시작 시 실행", true, autostarts(), None);

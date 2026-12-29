@@ -62,8 +62,9 @@ pub fn of_status(status: &str) -> &'static str {
         "소리 출력 중" => "volume-2",
         "연결됨" => "link-2",
         "연결 안 됨" => "link-2-off",
+        "꺼짐" => "power-off",
         "연결되면 설정 바뀜" => "hourglass",
-        "설정 일부를 바꾸지 못함" => "triangle-alert",
+        "설정 일부를 바꾸지 못함" | "응답 없음" => "triangle-alert",
         _ => "loader",
     }
 }
@@ -89,7 +90,7 @@ pub fn of_choice(name: &str) -> Option<&'static str> {
     })
 }
 
-const ICONS: [(&str, &[u8]); 58] = [
+const ICONS: [(&str, &[u8]); 60] = [
     (
         "arrow-left-right",
         include_bytes!("../../assets/icons/arrow-left-right.svg"),
@@ -225,6 +226,11 @@ const ICONS: [(&str, &[u8]); 58] = [
         include_bytes!("../../assets/icons/picture-in-picture-2.svg"),
     ),
     ("plus", include_bytes!("../../assets/icons/plus.svg")),
+    (
+        "bluetooth",
+        include_bytes!("../../assets/icons/bluetooth.svg"),
+    ),
+    ("headset", include_bytes!("../../assets/icons/headset.svg")),
     ("x", include_bytes!("../../assets/icons/x.svg")),
 ];
 

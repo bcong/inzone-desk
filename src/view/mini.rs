@@ -1,22 +1,25 @@
 //! 배터리 숫자만 남긴 얇은 창
 
 use super::icons::icon;
+use super::others::picture_of;
 use super::parts::{Look, Palette, icon_button, spinner, tip};
 use super::{IN_LINE, View};
-use crate::app::{Battery, Cell, MenuAction, Message, Row};
+use crate::app::{Battery, Cell, MenuAction, Message, OtherRow, Row};
 use gpui_kit::*;
 
 const LINE: f32 = 42.;
-const WIDTH: f32 = 206.;
+const WIDTH: f32 = 220.;
+const OTHER: f32 = 104.;
 const BUTTONS: f32 = 78.;
 const EDGE: f32 = 12.;
 
 pub(super) fn size_of(battery: &Battery) -> Size<Pixels> {
+    let others = battery.others.iter().filter(|o| o.shown()).count() as f32 * OTHER;
     let cards = battery.cards().max(1);
     let across = cards.min(IN_LINE) as f32;
     let down = cards.div_ceil(IN_LINE) as f32;
     size(
-        px(across * WIDTH + BUTTONS + EDGE + 2.),
+        px(across * WIDTH + others + BUTTONS + EDGE + 2.),
         px(down * LINE + 2.),
     )
 }
@@ -31,7 +34,10 @@ impl View {
     ) -> Stateful<Div> {
         let battery = self.battery.read(cx);
         let messages = battery.messages().clone();
-        let nothing = rows.is_empty().then(|| {
+        let others = battery.others.iter().filter(|o| o.shown());
+        let others: Vec<_> = others.map(|o| draw_other(o, base)).collect();
+        let empty = rows.is_empty() && others.is_empty();
+        let nothing = empty.then(|| {
             let line = div()
                 .h(px(LINE))
                 .flex()
@@ -78,7 +84,8 @@ impl View {
                     .flex()
                     .flex_wrap()
                     .children(nothing)
-                    .children(sets),
+                    .children(sets)
+                    .children(others),
             )
             .child(
                 div()
@@ -147,5 +154,33 @@ fn draw_part(cell: &Cell, mark: impl IntoElement, colors: &Palette) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(color))
                 .child(percent),
+        )
+}
+
+fn draw_other(row: &OtherRow, colors: &Palette) -> Stateful<Div> {
+    let status = row.status;
+    let on = status.is_some_and(|s| s.on);
+    let color = if on { colors.text } else { colors.muted };
+    let number = match status.and_then(|s| s.percent) {
+        Some(percent) => percent.to_string(),
+        None => row.text.into(),
+    };
+    let text = format!("{}: {}", row.name, row.text);
+    div()
+        .id(SharedString::from(row.key.clone()))
+        .w(px(OTHER))
+        .h(px(LINE))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .whitespace_nowrap()
+        .tooltip(tip(text, colors))
+        .child(icon(picture_of(row), 18., color))
+        .child(
+            div()
+                .text_size(px(if on { 15. } else { 13. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .child(number),
         )
 }

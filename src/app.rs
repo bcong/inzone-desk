@@ -5,12 +5,13 @@ use crate::deck;
 use crate::dongles::{self, Dongle};
 use crate::drain::Reading;
 use crate::games::{self, Game, Watched};
+use crate::headset::{self, OFF, Other, Source, Status};
 use crate::monitor::{self, Event};
 use crate::news;
 use crate::protocol::{Levels, Link, Reply};
 use crate::settings::{self, Values, WINDOWS_VOLUME};
 use crate::shortcuts::{self, Action, Shortcuts};
-use crate::store::{Alert, Known, Saved};
+use crate::store::{Alert, Choice, Known, Saved};
 use crate::update::{self, Release, Update};
 use crate::view::{self, View};
 use async_channel::Sender;
@@ -22,7 +23,11 @@ use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 pub enum Message {
-    Scanned(Vec<Dongle>),
+    Scanned(Vec<Dongle>, Vec<Other>),
+    /// 짝지은 블루투스 장치가 바뀌었다. 뒤는 바뀌기 직전의 출력 장치
+    Bluetooth(Vec<Other>, Option<String>),
+    /// 몇 번째로 연 헤드셋인지와 바뀐 상태. 빠졌으면 `None`
+    Headset(u64, Option<Status>),
     /// 몇 번째로 연 동글인지와 함께 온다. 다시 꽂은 뒤 늦게 온 옛 소식을 거른다.
     Dongle(u64, Event),
     Toggle,
@@ -99,6 +104,33 @@ pub struct Row {
     pub pending: usize,
 }
 
+struct Extra {
+    session: u64,
+    other: Other,
+    /// 아직 첫 대답을 받지 못했으면 `None`
+    status: Option<Status>,
+}
+
+/// 버즈가 아닌 장치 한 줄
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherRow {
+    pub key: String,
+    pub name: String,
+    pub bluetooth: bool,
+    /// 확인하는 중이면 `None`
+    pub status: Option<Status>,
+    pub text: &'static str,
+    pub choice: Choice,
+}
+
+impl OtherRow {
+    /// 배터리 창에 나오는지. 블루투스는 연결돼 있을 때만, 헤드셋은 상태를 알 때만 나온다.
+    pub fn shown(&self) -> bool {
+        let known = |s: Status| s.on || (s.answered && !self.bluetooth);
+        !self.choice.hidden && self.status.is_some_and(known)
+    }
+}
+
 /// 설정을 맞추기 전에 보여 줄 표
 pub struct Plan {
     /// 기준이 먼저 온다
@@ -139,6 +171,7 @@ pub struct Cell {
 pub struct Battery {
     pub saved: Saved,
     pub rows: Vec<Row>,
+    pub others: Vec<OtherRow>,
     /// 동글을 한 번이라도 찾아 보았는지
     pub scanned: bool,
     pub update: Update,
@@ -157,6 +190,11 @@ pub struct Battery {
     /// Stream Deck 플러그인이 마지막으로 물어본 때
     deck_seen: Option<Instant>,
     connected: Vec<Connected>,
+    extras: Vec<Extra>,
+    /// 짝지은 블루투스를 한 번이라도 찾아 보았는지
+    bluetooth_seen: bool,
+    /// 블루투스가 바뀐 것을 처리하는 동안만: 바뀌기 직전의 출력 장치
+    output_before: Option<String>,
     sessions: u64,
     unsaved: bool,
     messages: Sender<Message>,
@@ -169,10 +207,30 @@ impl Battery {
         let scanned = messages.clone();
         std::thread::spawn(move || {
             while scanned
-                .send_blocking(Message::Scanned(dongles::find()))
+                .send_blocking(Message::Scanned(dongles::find(), dongles::receivers()))
                 .is_ok()
             {
                 std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let bluetooth = messages.clone();
+        std::thread::spawn(move || {
+            audio::use_com();
+            let mut before = None;
+            let mut output = None;
+            loop {
+                let found = dongles::bluetooth();
+                if before.as_ref() != Some(&found) {
+                    if bluetooth
+                        .send_blocking(Message::Bluetooth(found.clone(), output))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    before = Some(found);
+                }
+                output = audio::default_output();
+                std::thread::sleep(Duration::from_secs(2));
             }
         });
         if update::enabled() {
@@ -201,6 +259,7 @@ impl Battery {
         Self {
             saved,
             rows: Vec::new(),
+            others: Vec::new(),
             scanned: false,
             update: Update::Idle,
             restart: false,
@@ -212,6 +271,9 @@ impl Battery {
             saying: BTreeMap::new(),
             deck_seen: None,
             connected: Vec::new(),
+            extras: Vec::new(),
+            bluetooth_seen: false,
+            output_before: None,
             sessions: 0,
             unsaved: false,
             messages,
@@ -224,7 +286,8 @@ impl Battery {
         &self.messages
     }
 
-    pub fn scanned(&mut self, found: Vec<Dongle>, cx: &mut Context<Self>) {
+    pub fn scanned(&mut self, found: Vec<Dongle>, receivers: Vec<Other>, cx: &mut Context<Self>) {
+        self.find_others(receivers, false, cx);
         // 이름이나 출력 장치만 바뀌었으면 연결은 그대로 두고 정보만 바꾼다
         self.connected
             .retain(|c| found.iter().any(|d| d.hid_path == c.dongle.hid_path));
@@ -253,6 +316,99 @@ impl Battery {
         if !std::mem::replace(&mut self.scanned, true) {
             cx.notify();
         }
+        self.refresh(cx);
+    }
+
+    pub fn bluetooth(&mut self, found: Vec<Other>, output: Option<String>, cx: &mut Context<Self>) {
+        // 쓰던 블루투스가 끊기면 Windows가 먼저 다른 장치로 옮기므로 직전 출력을 보고 판단한다
+        self.output_before = output;
+        self.find_others(found, true, cx);
+        self.output_before = None;
+        self.bluetooth_seen = true;
+        self.refresh(cx);
+    }
+
+    /// 찾은 장치로 목록을 맞춘다. `bluetooth`인 것과 아닌 것은 따로 찾으므로 나머지는 그대로 둔다.
+    fn find_others(&mut self, found: Vec<Other>, bluetooth: bool, cx: &mut Context<Self>) {
+        self.extras.retain(|extra| {
+            extra.is_bluetooth() != bluetooth || found.iter().any(|f| f.key == extra.other.key)
+        });
+        for other in found {
+            let old = self.extras.iter().position(|e| e.other.key == other.key);
+            let at = match old {
+                Some(at) => {
+                    self.extras[at].other = other;
+                    at
+                }
+                None => {
+                    self.sessions += 1;
+                    let session = self.sessions;
+                    if let Source::Receiver { hid_path, model } = &other.source {
+                        let messages = self.messages.clone();
+                        headset::spawn(hid_path.clone(), *model, move |status| {
+                            messages
+                                .send_blocking(Message::Headset(session, status))
+                                .is_ok()
+                        });
+                    }
+                    // 프로그램을 켠 뒤에 새로 짝지은 블루투스는 방금 켜진 것과 같다
+                    let new = bluetooth && self.bluetooth_seen;
+                    self.extras.push(Extra {
+                        session,
+                        other,
+                        status: new.then_some(OFF),
+                    });
+                    self.extras.len() - 1
+                }
+            };
+            if let Source::Bluetooth { on } = self.extras[at].other.source {
+                let status = Status { on, ..OFF };
+                self.other_changed(at, status, cx);
+            }
+        }
+    }
+
+    pub fn headset_changed(
+        &mut self,
+        session: u64,
+        status: Option<Status>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.extras.iter().position(|e| e.session == session) else {
+            return;
+        };
+        match status {
+            // 다음 확인 때 꽂혀 있으면 새로 연다
+            None => {
+                self.extras.remove(at);
+            }
+            Some(now) => self.other_changed(at, now, cx),
+        }
+        self.refresh(cx);
+    }
+
+    fn other_changed(&mut self, at: usize, now: Status, cx: &mut Context<Self>) {
+        let extra = &mut self.extras[at];
+        let before = extra.status.replace(now);
+        let before = before.filter(|s| s.answered).map(|s| s.on);
+        let endpoint = extra.other.endpoint.clone();
+        let skipped = self.choice(&self.extras[at].other.key).skipped;
+        if now.answered && before != Some(now.on) && !skipped {
+            self.follow(endpoint, before, now.on, cx);
+        }
+    }
+
+    fn choice(&self, key: &str) -> Choice {
+        self.saved.others.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn choose(&mut self, key: &str, choice: Choice, cx: &mut Context<Self>) {
+        if choice == Choice::default() {
+            self.saved.others.remove(key);
+        } else {
+            self.saved.others.insert(key.to_owned(), choice);
+        }
+        self.saved.save();
         self.refresh(cx);
     }
 
@@ -359,7 +515,7 @@ impl Battery {
         self.refresh(cx);
     }
 
-    /// 버즈가 연결되거나 끊기면 Windows 기본 출력을 맞춘다.
+    /// 버즈나 헤드셋이 연결되거나 끊기면 Windows 기본 출력을 맞춘다.
     fn follow(
         &mut self,
         endpoint: Option<String>,
@@ -368,27 +524,42 @@ impl Battery {
         cx: &mut Context<Self>,
     ) {
         // 막 켰을 때는 모든 동글이 첫 대답을 한 뒤에 판단한다
-        let waiting = before.is_none() && self.connected.iter().any(|c| c.link.is_none());
+        let silent = self.extras.iter().any(|e| e.status.is_none());
+        let silent = silent || self.connected.iter().any(|c| c.link.is_none());
+        let waiting = before.is_none() && silent;
         let Some(changed) = endpoint.filter(|_| self.saved.auto_switch && !waiting) else {
             return;
         };
         let buds = self.outputs();
-        let current = audio::default_output();
+        let was_here = !now && self.output_before.as_ref() == Some(&changed);
+        let current = if was_here {
+            Some(changed.clone())
+        } else {
+            audio::default_output()
+        };
         if let Some(target) = audio::target(&changed, before, now, &buds, current.as_deref()) {
-            if audio::switch_to(&target, &buds).is_err() {
+            if rehearsing() {
+                eprintln!("소리를 옮기는 척: {target}");
+            } else if audio::switch_to(&target, &buds).is_err() {
                 return;
             }
             let one = |c: &&Connected| c.dongle.endpoint.as_ref() == Some(&target);
-            if let Some(one) = self.connected.iter().find(one) {
-                let name = self.name_of(&one.dongle.usb_id);
-                let title = "소리 자동 전환".into();
-                self.say(
-                    Alert::Switch,
-                    title,
-                    format!("이제 {name}에서 소리가 나옵니다"),
-                    cx,
-                );
-            }
+            let buds = self.connected.iter().find(one);
+            let name = match buds {
+                Some(one) => self.name_of(&one.dongle.usb_id),
+                None => {
+                    let mut others = self.extras.iter().map(|e| &e.other);
+                    let other = others.find(|o| o.endpoint.as_ref() == Some(&target));
+                    other.map_or("다른 장치".into(), |o| o.name.clone())
+                }
+            };
+            let title = "소리 자동 전환".into();
+            self.say(
+                Alert::Switch,
+                title,
+                format!("이제 {name}에서 소리가 나옵니다"),
+                cx,
+            );
         }
     }
 
@@ -422,10 +593,15 @@ impl Battery {
         cx.notify();
     }
 
-    /// 버즈의 출력 장치마다 지금 연결돼 있는지
-    fn outputs(&self) -> BTreeMap<String, bool> {
+    /// 자동 전환이 다루는 출력 장치마다 지금 연결돼 있는지. 버즈가 다른 장치보다 먼저다.
+    fn outputs(&self) -> Vec<(String, bool)> {
         let one = |c: &Connected| Some((c.dongle.endpoint.clone()?, c.linked()));
-        self.connected.iter().filter_map(one).collect()
+        let others = self
+            .extras
+            .iter()
+            .filter_map(|e| e.output().filter(|_| !self.choice(&e.other.key).skipped));
+        let buds = self.connected.iter().filter_map(one);
+        buds.chain(others).collect()
     }
 
     /// 안내를 확인하면 될 이름과 지금 Windows 이름(다를 때만). 앱에서 붙여 둔 이름은 그대로 살린다.
@@ -527,7 +703,27 @@ impl Battery {
                 row(one, known(one), original, playing)
             })
             .collect();
-        if rows != self.rows {
+        let others: Vec<OtherRow> = self
+            .extras
+            .iter()
+            .map(|extra| OtherRow {
+                key: extra.other.key.clone(),
+                name: extra.other.name.clone(),
+                bluetooth: extra.is_bluetooth(),
+                status: extra.status,
+                text: match extra.status {
+                    None => "확인 중",
+                    Some(status) if !status.answered => "응답 없음",
+                    Some(status) if !status.on && extra.is_bluetooth() => "연결 안 됨",
+                    Some(status) if !status.on => "꺼짐",
+                    Some(_) if output.is_some() && extra.other.endpoint == output => "소리 출력 중",
+                    Some(_) => "연결됨",
+                },
+                choice: self.choice(&extra.other.key),
+            })
+            .collect();
+        if rows != self.rows || others != self.others {
+            self.others = others;
             self.rows = rows;
             cx.notify();
         }
@@ -559,7 +755,13 @@ impl Battery {
             };
             format!("{}: {text}", row.name)
         };
-        let lines: Vec<String> = self.rows.iter().map(line).collect();
+        let other = |other: &OtherRow| {
+            let percent = other.status.and_then(|s| s.percent);
+            let text = percent.map_or(other.text.to_owned(), |p| format!("{p}%"));
+            format!("{}: {text}", other.name)
+        };
+        let others = self.others.iter().filter(|o| o.shown()).map(other);
+        let lines: Vec<String> = self.rows.iter().map(line).chain(others).collect();
         if lines.is_empty() {
             "INZONE Buds 동글 없음".into()
         } else {
@@ -1248,6 +1450,18 @@ fn rehearsing() -> bool {
     cfg!(debug_assertions) && std::env::var_os("INZONE_REHEARSE").is_some()
 }
 
+impl Extra {
+    /// 소리를 옮길 때 볼 출력 장치와 연결 여부. 켜졌는지 모르면 꺼진 것으로 여기지 않고 뺀다.
+    fn output(&self) -> Option<(String, bool)> {
+        let status = self.status.filter(|s| s.answered)?;
+        Some((self.other.endpoint.clone()?, status.on))
+    }
+
+    fn is_bluetooth(&self) -> bool {
+        matches!(self.other.source, Source::Bluetooth { .. })
+    }
+}
+
 impl Connected {
     fn linked(&self) -> bool {
         self.link.is_some_and(Link::any)
@@ -1651,6 +1865,30 @@ mod tests {
             full: None,
             low: [false; 2],
         }
+    }
+
+    #[test]
+    fn leaves_sound_on_a_silent_headset() {
+        let mut extra = Extra {
+            session: 1,
+            other: Other {
+                key: "headset".into(),
+                name: "headset".into(),
+                endpoint: Some("headset".into()),
+                source: Source::Bluetooth { on: false },
+            },
+            status: Some(Status::default()),
+        };
+        let pick = |extra: &Extra| {
+            let known: Vec<_> = [("buds".to_owned(), true)]
+                .into_iter()
+                .chain(extra.output())
+                .collect();
+            audio::target("buds", None, true, &known, Some("headset"))
+        };
+        assert_eq!(pick(&extra), None);
+        extra.status = Some(OFF);
+        assert_eq!(pick(&extra), Some("buds".into()));
     }
 
     #[test]

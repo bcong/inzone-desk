@@ -1,6 +1,7 @@
 //! 동글 하나와 대화하는 스레드. 연결 여부는 2초마다, 배터리는 1분마다 묻고 그 사이 오는 알림도 받는다.
 
-use crate::protocol::{self, BATTERY, FIRMWARE, MODEL, PARTS, REPORT_SIZE, Reply};
+use crate::dongles;
+use crate::protocol::{self, BATTERY, FIRMWARE, MODEL, PARTS, Reply};
 use crate::settings::{CALL_SWITCH, DESTINATION, TOUCH, Values};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -204,45 +205,53 @@ fn given_up(job: &Job, report: &dyn Fn(Event) -> bool) -> bool {
 }
 
 /// 읽기 하나를 늘 걸어 두고 그 사이에 쓸 수 있게 겹침 입출력을 쓴다.
-struct Port {
+pub struct Port {
     handle: Owned<HANDLE>,
     read_event: Owned<HANDLE>,
     write_event: Owned<HANDLE>,
     // 커널이 쓰는 동안 주소가 바뀌지 않도록 힙에 둔다
-    pending: Box<(OVERLAPPED, [u8; REPORT_SIZE])>,
+    pending: Box<(OVERLAPPED, Vec<u8>)>,
+    /// 쓰는 보고서의 길이
+    written: usize,
     reading: bool,
 }
 
 impl Port {
-    fn open(path: &str) -> Result<Self> {
+    pub fn open(path: &str) -> Result<Self> {
         let path = HSTRING::from(path);
         // SAFETY: 문자열은 호출 동안 살아 있고 받은 핸들은 Owned가 닫는다.
         unsafe {
+            let handle = Owned::new(CreateFileW(
+                PCWSTR(path.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )?);
+            let caps = dongles::caps(*handle).ok_or_else(Error::from_thread)?;
             Ok(Self {
-                handle: Owned::new(CreateFileW(
-                    PCWSTR(path.as_ptr()),
-                    (GENERIC_READ | GENERIC_WRITE).0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    None,
-                )?),
+                handle,
+                written: caps.OutputReportByteLength.into(),
                 read_event: Owned::new(CreateEventW(None, true, false, None)?),
                 write_event: Owned::new(CreateEventW(None, true, false, None)?),
-                pending: Box::new((OVERLAPPED::default(), [0; REPORT_SIZE])),
+                pending: Box::new((
+                    OVERLAPPED::default(),
+                    vec![0; caps.InputReportByteLength.into()],
+                )),
                 reading: false,
             })
         }
     }
 
     /// 보고서 하나를 기다린다. 시간이 지나면 `None`이고 읽기는 그대로 걸려 있다.
-    fn read(&mut self, wait: Duration) -> Result<Option<[u8; REPORT_SIZE]>> {
+    pub fn read(&mut self, wait: Duration) -> Result<Option<Vec<u8>>> {
         // SAFETY: 버퍼와 OVERLAPPED는 힙에 있고, 읽기가 걸려 있는 동안 건드리지 않으며 Drop에서 취소를 기다린다.
         unsafe {
             if !self.reading {
                 let (overlapped, buffer) = &mut *self.pending;
-                *buffer = [0; REPORT_SIZE];
+                buffer.fill(0);
                 *overlapped = OVERLAPPED {
                     hEvent: *self.read_event,
                     ..Default::default()
@@ -258,11 +267,14 @@ impl Port {
             }
             self.reading = false;
             GetOverlappedResult(*self.handle, &self.pending.0, &mut 0, false)?;
-            Ok(Some(self.pending.1))
+            Ok(Some(self.pending.1.clone()))
         }
     }
 
-    fn write(&mut self, report: &[u8; REPORT_SIZE]) -> Result<()> {
+    /// 모자라는 뒤쪽은 0으로 채운다.
+    pub fn write(&mut self, report: &[u8]) -> Result<()> {
+        let mut report = report.to_vec();
+        report.resize(self.written, 0);
         let mut overlapped = OVERLAPPED {
             hEvent: *self.write_event,
             ..Default::default()
@@ -271,7 +283,7 @@ impl Port {
         unsafe {
             started(WriteFile(
                 *self.handle,
-                Some(report),
+                Some(&report),
                 None,
                 Some(&mut overlapped),
             ))?;

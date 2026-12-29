@@ -1,7 +1,6 @@
 //! Windows 기본 출력 장치, 출력 장치의 이름과 음량을 읽고 바꾼다.
 
 use anyhow::Result;
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -12,7 +11,9 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows_core::{
     BOOL, GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR, interface,
@@ -49,12 +50,18 @@ unsafe trait IPolicyConfig: IUnknown {
     fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
 
+/// 주 스레드가 아닌 곳에서 이 모듈을 쓰기 전에 한 번 부른다.
+pub fn use_com() {
+    // SAFETY: 이 스레드가 끝날 때까지 COM을 쓰며, 이미 초기화돼 있어도 해가 없다.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
 pub fn default_output() -> Option<String> {
     output_for(eConsole)
 }
 
 fn output_for(role: ERole) -> Option<String> {
-    // SAFETY: GPUI가 주 스레드의 COM을 초기화해 두었고 이 모듈은 주 스레드에서만 부른다.
+    // SAFETY: GPUI가 주 스레드의 COM을 초기화해 두었고 다른 스레드는 use_com을 먼저 부른다.
     // GetId가 준 문자열은 복사한 뒤 한 번만 해제한다.
     unsafe {
         let devices: IMMDeviceEnumerator =
@@ -131,9 +138,10 @@ pub fn rename(endpoint: &str, name: &str) -> Result<()> {
 }
 
 /// 통신용 출력을 버즈가 아닌 장치로 따로 정해 두었으면 그 설정은 건드리지 않는다.
-pub fn switch_to(endpoint: &str, buds: &BTreeMap<String, bool>) -> Result<()> {
+pub fn switch_to(endpoint: &str, known: &Outputs) -> Result<()> {
     let call = output_for(eCommunications);
-    let follow_call = call == default_output() || call.is_some_and(|id| buds.contains_key(&id));
+    let follow_call = call == default_output()
+        || call.is_some_and(|id| known.iter().any(|(known, _)| *known == id));
     let id = HSTRING::from(endpoint);
     // SAFETY: 인터페이스 정의는 위의 순서와 같고 id는 호출이 끝날 때까지 살아 있다.
     unsafe {
@@ -153,24 +161,29 @@ pub fn switch_to(endpoint: &str, buds: &BTreeMap<String, bool>) -> Result<()> {
     Ok(())
 }
 
+/// 자동 전환이 다루는 출력 장치의 ID와 지금 연결 여부
+pub type Outputs = [(String, bool)];
+
 /// 어느 버즈로 소리를 돌릴지 정한다. 새로 연결된 쪽이 우선이고 `None`이면 그대로 둔다.
-/// `before`는 직전 연결 여부(처음이면 `None`), `buds`는 출력 장치 ID별 지금 연결 여부.
+/// `before`는 직전 연결 여부(처음이면 `None`), `known`은 앞에 있을수록 먼저 고른다.
 pub fn target(
     changed: &str,
     before: Option<bool>,
     now: bool,
-    buds: &BTreeMap<String, bool>,
+    known: &Outputs,
     current: Option<&str>,
 ) -> Option<String> {
     if now && before == Some(false) {
         return (current != Some(changed)).then(|| changed.to_owned());
     }
     // 쓰던 버즈가 꺼졌거나 프로그램을 막 켰을 때: 기본 출력이 꺼진 버즈면 켜져 있는 버즈로
-    if buds.get(current?) != Some(&false) {
+    let current = current?;
+    if !known.iter().any(|(id, linked)| id == current && !linked) {
         return None;
     }
-    buds.iter()
-        .find(|(_, linked)| **linked)
+    known
+        .iter()
+        .find(|(_, linked)| *linked)
         .map(|(id, _)| id.clone())
 }
 
@@ -186,7 +199,7 @@ mod tests {
         two: bool,
         current: &str,
     ) -> Option<String> {
-        let buds = BTreeMap::from([("1".to_owned(), one), ("2".to_owned(), two)]);
+        let buds = [("1".to_owned(), one), ("2".to_owned(), two)];
         target(changed, before, now, &buds, Some(current))
     }
 

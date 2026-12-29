@@ -86,6 +86,16 @@ impl Alerts {
     }
 }
 
+/// 버즈가 아닌 장치 하나에 대한 선택
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    /// 목록에서 숨긴다
+    pub hidden: bool,
+    /// 켜져도 소리를 옮기지 않는다
+    pub skipped: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
@@ -109,6 +119,8 @@ pub struct Saved {
     pub games: BTreeMap<String, Game>,
     /// 하는 일과 키. 처음에는 비어 있다. 모르는 이름이 있어도 나머지는 읽히게 글자로 둔다.
     pub shortcuts: BTreeMap<String, String>,
+    /// 버즈가 아닌 장치마다의 선택
+    pub others: BTreeMap<String, Choice>,
     pub dongles: BTreeMap<String, Known>,
 }
 
@@ -128,6 +140,7 @@ impl Default for Saved {
             seen: None,
             games: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
+            others: BTreeMap::new(),
             dongles: BTreeMap::new(),
         }
     }
